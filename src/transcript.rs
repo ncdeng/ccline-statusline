@@ -210,6 +210,41 @@ fn recent_speed(scan: &Scan) -> Option<Speed> {
     Some(Speed { tps: out / (ms / 1000.0), ttft, n: done.len() })
 }
 
+/// A transcript path, or a session id looked up as ~/.claude/projects/*/<id>.jsonl.
+pub fn find_transcript(arg: &str) -> Option<std::path::PathBuf> {
+    let p = Path::new(arg);
+    if arg.ends_with(".jsonl") {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let name = format!("{arg}.jsonl");
+    std::fs::read_dir(crate::paths::claude_dir().join("projects"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|d| d.path().join(&name))
+        .find(|f| f.is_file())
+}
+
+/// The countdown and the speed as data, for `--tail`: when the main-thread
+/// prompt cache expires (ms since epoch) and its TTL, tok/s and the latest
+/// time to first token, from the transcript alone (no prompt_cache on stdin).
+pub fn tail_json(path: &Path) -> Value {
+    let Ok(tail) = Tail::read(path, 256 * 1024) else { return Value::Null };
+    let scan = scan_transcript(tail.lines());
+    let mut speed = recent_speed(&scan);
+    if speed.as_ref().is_none_or(|s| s.n < TPS_WINDOW) && !tail.is_whole {
+        if let Ok(more) = Tail::read(path, 2 * 1024 * 1024) {
+            speed = recent_speed(&scan_transcript(more.lines())).or(speed);
+        }
+    }
+    let ttl = scan.ttl_ms.unwrap_or(HOUR_MS);
+    serde_json::json!({
+        "cacheExpiresAt": cache_anchor(&scan).filter(|a| *a != 0.0).map(|a| a + ttl),
+        "cacheTtlMs": ttl,
+        "tps": speed.as_ref().map(|s| s.tps),
+        "ttftMs": speed.as_ref().and_then(|s| s.ttft),
+    })
+}
+
 /// Speed from the shared 256 KB scan; a 2 MB read only when that holds too few responses.
 pub fn fmt_tps(path: Option<&str>, tail: Option<&Tail>, scan: Option<&Scan>) -> String {
     let (Some(scan), Some(tail)) = (scan, tail) else { return String::new() };

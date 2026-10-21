@@ -151,6 +151,14 @@ fn main() {
         println!("{}", out.unwrap_or(Value::Null));
         return;
     }
+    // `--tail <transcript path or session id>`: the cache countdown and the
+    // speed as JSON, for the same kind of surface.
+    if std::env::args().nth(1).as_deref() == Some("--tail") {
+        let arg = std::env::args().nth(2).unwrap_or_default();
+        let out = transcript::find_transcript(&arg).map(|p| guard(|| transcript::tail_json(&p)).unwrap_or(Value::Null));
+        println!("{}", out.unwrap_or(Value::Null));
+        return;
+    }
 
     let raw = read_stdin();
     let data: Value = serde_json::from_str(if raw.is_empty() { "{}" } else { &raw })
