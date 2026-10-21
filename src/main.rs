@@ -133,6 +133,24 @@ fn main() {
         thread::sleep(Duration::from_secs(5));
         std::process::exit(0);
     });
+    // `--week <resets_at> <used_percentage>`: this 7d window's spend as JSON
+    // ({"usd","tokens","behind"}, or null), for a surface that draws the status
+    // line itself, like the Claude Desktop mod. Same scan and cache as below.
+    if std::env::args().nth(1).as_deref() == Some("--week") {
+        let a: Vec<String> = std::env::args().skip(2).collect();
+        let pct = a.get(1).and_then(|s| s.parse::<f64>().ok());
+        let w = serde_json::json!({ "resets_at": a.first(), "used_percentage": pct });
+        // Called far less often than the status line, so catch up here: each
+        // call reads at most WEEK_READ_CAP, and a long transcript takes many.
+        let t0 = Instant::now();
+        let mut week = guard(|| quota::week_spend(Some(&w))).flatten();
+        while week.as_ref().is_some_and(|wk| wk.behind) && t0.elapsed() < Duration::from_secs(4) {
+            week = guard(|| quota::week_spend(Some(&w))).flatten();
+        }
+        let out = week.map(|wk| serde_json::json!({ "usd": wk.usd, "tokens": wk.tokens, "behind": wk.behind }));
+        println!("{}", out.unwrap_or(Value::Null));
+        return;
+    }
 
     let raw = read_stdin();
     let data: Value = serde_json::from_str(if raw.is_empty() { "{}" } else { &raw })
