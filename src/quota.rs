@@ -8,7 +8,7 @@ use crate::store::{read_json, write_json_atomic};
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -131,17 +131,19 @@ pub fn resolve_rate_limits(stdin_rl: Option<&Value>) -> Option<Value> {
 
 const SEVEN_DAYS_MS: f64 = 7.0 * 24.0 * HOUR_MS;
 const WEEK_SCAN_EVERY_MS: f64 = MINUTE_MS;
-// Bumped when week-spend.json changes shape; an older file is rebuilt.
-const WEEK_SPEND_VERSION: u32 = 2;
+// Bumped when week-spend.json changes shape, or when what is counted or its
+// price changes; an older file is rebuilt.
+const WEEK_SPEND_VERSION: u32 = 3;
 // Bytes read in one scan while catching up, over all files.
 const WEEK_READ_CAP: u64 = 32 * 1024 * 1024;
-// A message's records are written one after another, so a few recent ids catch its repeats.
-const RECENT_IDS: usize = 16;
 
 /// USD per million tokens: input, output, cache read. Cache writes: 5 min 1.25x input, 1 h 2x.
-/// Longer keys first, so "claude-opus-5-5" is not read as "claude-opus-5".
+/// https://platform.claude.com/docs/en/about-claude/pricing, checked 2026-12-22.
 const PRICES: &[(&str, [f64; 3])] = &[
-    ("claude-sonnet-5-5", [2.0, 10.0, 0.1]), // CC 2.1.296 prices its cache reads at $0.10
+    ("claude-fable-5-2", [8.0, 40.0, 0.2]),
+    ("claude-opus-5-6", [4.0, 20.0, 0.2]),
+    ("claude-sonnet-5-6", [2.0, 10.0, 0.1]),
+    ("claude-sonnet-5-5", [2.0, 10.0, 0.1]),
     ("claude-sonnet-4-6", [3.0, 15.0, 0.3]),
     ("claude-fable-5-1", [10.0, 50.0, 0.25]),
     ("claude-haiku-5-5", [0.1, 0.5, 0.01]),
@@ -155,11 +157,34 @@ const PRICES: &[(&str, [f64; 3])] = &[
     ("claude-opus-5", [5.0, 25.0, 0.5]),
 ];
 
-/// API list price of one response's usage, or None for a model not in PRICES.
+/// "claude-opus-5-6-20261201" as ("opus", 5, 6); no minor version is 0.
+fn model_version(m: &str) -> Option<(&str, u32, u32)> {
+    let mut it = m.strip_prefix("claude-")?.split('-');
+    let family = it.next()?;
+    let major = it.next()?.parse().ok()?;
+    // A longer number is the release date.
+    let minor = it.next().filter(|s| s.len() <= 2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some((family, major, minor))
+}
+
+/// The model's row in PRICES. A version newer than the table takes the row of
+/// the closest older one of its family and major version, the best guess until
+/// the table is updated.
+fn price_row(m: &str) -> Option<&'static (&'static str, [f64; 3])> {
+    let (family, major, minor) = model_version(m)?;
+    PRICES
+        .iter()
+        .filter_map(|row| Some((model_version(row.0)?, row)))
+        .filter(|((f, ma, mi), _)| *f == family && *ma == major && *mi <= minor)
+        .max_by_key(|((_, _, mi), _)| *mi)
+        .map(|(_, row)| row)
+}
+
+/// API list price of one response's usage, or None for a model PRICES does not cover.
 pub fn usage_cost(model: Option<&Value>, u: &Value) -> Option<f64> {
     let m = model.filter(|v| !v.is_null()).map(js::to_string).unwrap_or_default().to_lowercase();
     let m = m.split('[').next().unwrap_or("");
-    let &(key, prices) = PRICES.iter().find(|(k, _)| m.starts_with(k))?;
+    let &(key, prices) = price_row(m)?;
     let [mut p_in, mut p_out, mut p_read] = prices;
     let n = |k: &str| js::number_or0(u.get(k));
     let inp = n("input_tokens");
@@ -178,6 +203,10 @@ pub fn usage_cost(model: Option<&Value>, u: &Value) -> Option<f64> {
     if key == "claude-haiku-5-5" && inp + read + w5 + w1 > 100_000.0 {
         (p_in, p_out, p_read) = (0.5, 2.5, 0.05);
     }
+    // Fast mode costs twice as much, cache reads and writes included.
+    if u.get("speed").and_then(Value::as_str) == Some("fast") {
+        (p_in, p_out, p_read) = (p_in * 2.0, p_out * 2.0, p_read * 2.0);
+    }
     let searches = js::number_or0(js::get(Some(u), &["server_tool_use", "web_search_requests"]));
     Some((inp * p_in + out * p_out + read * p_read + w5 * 1.25 * p_in + w1 * 2.0 * p_in) / 1e6 + searches * 0.01)
 }
@@ -188,6 +217,19 @@ fn usage_tokens(u: &Value) -> f64 {
         .iter()
         .map(|k| js::number_or0(u.get(*k)))
         .sum()
+}
+
+/// The .jsonl files in a subagents folder and below: a workflow keeps its
+/// agents in subagents/workflows/<run>/.
+fn list_subagents(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(ents) = fs::read_dir(dir) else { return };
+    for e in ents.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            list_subagents(&e.path(), out);
+        } else if e.file_name().to_string_lossy().ends_with(".jsonl") {
+            out.push(e.path());
+        }
+    }
 }
 
 /// Every transcript and subagent file under ~/.claude/projects.
@@ -205,12 +247,7 @@ fn list_transcripts(projects: &Path) -> Vec<PathBuf> {
             if ft.is_file() && name.to_string_lossy().ends_with(".jsonl") {
                 out.push(e.path());
             } else if ft.is_dir() {
-                let Ok(subs) = fs::read_dir(e.path().join("subagents")) else { continue };
-                for s in subs.flatten() {
-                    if s.file_name().to_string_lossy().ends_with(".jsonl") {
-                        out.push(s.path());
-                    }
-                }
+                list_subagents(&e.path().join("subagents"), &mut out);
             }
         }
     }
@@ -220,8 +257,6 @@ fn list_transcripts(projects: &Path) -> Vec<PathBuf> {
 #[derive(Serialize, Deserialize)]
 struct FileState {
     off: u64,
-    /// The file's last message ids, with the cost and tokens counted for each.
-    recent: Vec<(String, (f64, f64))>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -234,7 +269,8 @@ struct WeekState {
     scanned_at: f64,
     behind: bool,
     files: HashMap<String, FileState>,
-    seen: Vec<String>,
+    /// The cost and tokens counted for each message id in this window.
+    seen: HashMap<String, (f64, f64)>,
 }
 
 pub struct Week {
@@ -243,17 +279,11 @@ pub struct Week {
     pub behind: bool,
 }
 
-/// Message ids counted in this window, in the order they were seen.
-struct Seen {
-    order: Vec<String>,
-    set: HashSet<String>,
-}
-
 /// Adds the cost and tokens of responses in complete lines from the window's
-/// start, once per message id: `seen` holds every id counted this window (a
-/// forked conversation repeats the messages it was forked from), f.recent the
-/// file's last ids, whose later records add only their growth.
-fn tally_spend(text: &str, f: &mut FileState, seen: &mut Seen, start: f64, st: &mut WeekState) {
+/// start, once per message id. A message has several records, and a forked
+/// conversation repeats the messages it was forked from, some with a usage of
+/// 0; the largest figure counts, whichever file is read first.
+fn tally_spend(text: &str, start: f64, st: &mut WeekState) {
     for line in text.split('\n') {
         if !line.contains("\"usage\"") {
             continue;
@@ -278,26 +308,10 @@ fn tally_spend(text: &str, f: &mut FileState, seen: &mut Seen, start: f64, st: &
         let n = usage_tokens(usage);
         let chars: Vec<char> = id.chars().collect();
         let tag: String = chars[chars.len().saturating_sub(12)..].iter().collect();
-        if let Some(e) = f.recent.iter_mut().find(|(t, _)| *t == tag) {
-            let (pc, pn) = e.1;
-            if c > pc || n > pn {
-                st.total += (c - pc).max(0.0);
-                st.tokens += (n - pn).max(0.0);
-                e.1 = (c.max(pc), n.max(pn));
-            }
-            continue;
-        }
-        if seen.set.contains(&tag) {
-            continue;
-        }
-        seen.set.insert(tag.clone());
-        seen.order.push(tag.clone());
-        f.recent.push((tag, (c, n)));
-        st.total += c;
-        st.tokens += n;
-        if f.recent.len() > RECENT_IDS {
-            f.recent.remove(0);
-        }
+        let e = st.seen.entry(tag).or_insert((0.0, 0.0));
+        st.total += (c - e.0).max(0.0);
+        st.tokens += (n - e.1).max(0.0);
+        *e = (c.max(e.0), n.max(e.1));
     }
 }
 
@@ -338,14 +352,12 @@ pub fn week_spend(w: Option<&Value>) -> Option<Week> {
             scanned_at: 0.0,
             behind: true,
             files: HashMap::new(),
-            seen: Vec::new(),
+            seen: HashMap::new(),
         },
     };
     if !st.behind && now - st.scanned_at < WEEK_SCAN_EVERY_MS {
         return Some(Week { usd: st.total, tokens: st.tokens, behind: false });
     }
-    let order = std::mem::take(&mut st.seen);
-    let mut seen = Seen { set: order.iter().cloned().collect(), order };
     let mut budget = WEEK_READ_CAP;
     let mut behind = false;
     let projects = paths::projects();
@@ -359,12 +371,9 @@ pub fn week_spend(w: Option<&Value>) -> Option<Week> {
         let size = stat.len();
         let mut f = match st.files.remove(&rel) {
             Some(f) if size >= f.off => f,
-            _ => FileState { off: 0, recent: Vec::new() },
+            _ => FileState { off: 0 },
         };
         if size == f.off {
-            if !f.recent.is_empty() && now - mtime > HOUR_MS {
-                f.recent.clear();
-            }
             st.files.insert(rel, f);
             continue;
         }
@@ -384,12 +393,11 @@ pub fn week_spend(w: Option<&Value>) -> Option<Week> {
         // The last line may still be being written.
         if let Some(end) = buf.iter().rposition(|&b| b == b'\n') {
             budget -= end as u64 + 1;
-            tally_spend(&String::from_utf8_lossy(&buf[..=end]), &mut f, &mut seen, start, &mut st);
+            tally_spend(&String::from_utf8_lossy(&buf[..=end]), start, &mut st);
             f.off += end as u64 + 1;
         }
         st.files.insert(rel, f);
     }
-    st.seen = seen.order;
     st.scanned_at = now;
     st.behind = behind;
     if let Ok(v) = serde_json::to_value(&st) {
@@ -462,11 +470,63 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn prices_pick_the_longest_key() {
+    fn prices_match_the_version() {
         let u = json!({ "input_tokens": 1_000_000, "output_tokens": 0 });
         assert_eq!(usage_cost(Some(&json!("claude-opus-5-5[1m]")), &u), Some(4.0));
         assert_eq!(usage_cost(Some(&json!("claude-opus-5-20260101")), &u), Some(5.0));
+        assert_eq!(usage_cost(Some(&json!("claude-opus-5-6")), &u), Some(4.0));
+        assert_eq!(usage_cost(Some(&json!("claude-fable-5-2")), &u), Some(8.0));
+        assert_eq!(usage_cost(Some(&json!("claude-opus-5-9")), &u), Some(4.0)); // not listed: as 5.6
+        assert_eq!(usage_cost(Some(&json!("claude-opus-4-1")), &u), None);
+        assert_eq!(usage_cost(Some(&json!("claude-opus-9")), &u), None);
         assert_eq!(usage_cost(Some(&json!("gpt-5")), &u), None);
+    }
+
+    #[test]
+    fn repeated_messages_count_once_in_any_order() {
+        let line = |n: u32| {
+            json!({ "type": "assistant", "timestamp": "2026-12-20T00:00:00Z", "message": {
+                "id": "msg_1", "model": "claude-opus-5-6", "usage": { "input_tokens": n } } })
+            .to_string()
+        };
+        for order in [[0, 500, 1000], [1000, 0, 500]] {
+            let mut st = WeekState {
+                v: WEEK_SPEND_VERSION,
+                window: 0,
+                total: 0.0,
+                tokens: 0.0,
+                scanned_at: 0.0,
+                behind: true,
+                files: HashMap::new(),
+                seen: HashMap::new(),
+            };
+            for n in order {
+                tally_spend(&line(n), 0.0, &mut st);
+            }
+            assert_eq!(st.tokens, 1000.0);
+            assert!((st.total - 0.004).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn fast_mode_doubles_the_price() {
+        let u = json!({ "input_tokens": 1_000_000, "cache_read_input_tokens": 1_000_000, "speed": "fast" });
+        assert_eq!(usage_cost(Some(&json!("claude-opus-5-6")), &u), Some(8.4));
+    }
+
+    #[test]
+    fn lists_workflow_subagents() {
+        let root = std::env::temp_dir().join(format!("ccline-list-{}", std::process::id()));
+        let run = root.join("proj/session/subagents/workflows/wf_1");
+        fs::create_dir_all(&run).unwrap();
+        for f in ["proj/session.jsonl", "proj/session/subagents/agent-a.jsonl"] {
+            fs::write(root.join(f), "").unwrap();
+        }
+        fs::write(run.join("agent-b.jsonl"), "").unwrap();
+        fs::write(run.join("agent-b.meta.json"), "").unwrap();
+        let n = list_transcripts(&root).len();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(n, 3);
     }
 
     #[test]

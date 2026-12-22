@@ -436,7 +436,9 @@ mod tests {
         assert_eq!(m("claude-3-5-haiku-20241022"), "Haiku 3.5");
         assert_eq!(m("claude-fable-5-1"), "D");
         let models = parse_toml(DEFAULT_MODELS);
-        assert_eq!(model_name(Some(&json!({ "id": "claude-fable-5-1" })), Some(&models)), "Fable 5.1");
+        let d = |id: &str, name: &str| model_name(Some(&json!({ "id": id, "display_name": name })), Some(&models));
+        assert_eq!(d("claude-opus-5-6", "Opus 5.6"), "Opus 5.6");
+        assert_eq!(d("claude-fable-5-2", "Fable 5.2"), "Fable 5.2");
     }
 
     #[test]

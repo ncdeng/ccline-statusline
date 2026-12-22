@@ -1,52 +1,17 @@
 # CCometixLine Model Configuration
-# This file defines model display names and context limits for different LLM models
 # File location: ~/.claude/ccline/models.toml
 #
-# Claude models are automatically recognized (Sonnet, Opus, Haiku) with
-# version extraction. You only need to add entries here for overrides or
-# third-party models.
+# 不要在这里写 Claude 模型。没有匹配条目时，名字和上下文窗口都取自
+# Claude Code 传来的数据（display_name、context_window_size），新模型自动识别。
+# pattern 是子串匹配："opus-5" 会把 opus-5-6 也显示成 "Opus 5"。
+#
+# 只有第三方模型，或者想改显示名时，才加条目：
+# [[models]]
+# pattern = "glm-4.5"
+# display_name = "GLM-4.5"
+# context_limit = 128000
 
-# Model configurations (simple substring matching)
-# Each [[models]] section defines a model pattern and its properties
-# These take priority over built-in Claude model recognition
-
-# Opus 5 / Sonnet 5 / Fable 默认按 200k 算，会把 1M 会话显示成 ~88%。
-# 官方 stdin 里 context_window_size 是 1000000，这里对齐。
-[[models]]
-pattern = "opus-5-5"
-display_name = "Opus 5.5"
-context_limit = 1000000
-
-[[models]]
-pattern = "opus-5"
-display_name = "Opus 5"
-context_limit = 1000000
-
-[[models]]
-pattern = "sonnet-5-5"
-display_name = "Sonnet 5.5"
-context_limit = 1000000
-
-[[models]]
-pattern = "sonnet-5"
-display_name = "Sonnet 5"
-context_limit = 1000000
-
-[[models]]
-pattern = "fable-5-1"
-display_name = "Fable 5.1"
-context_limit = 1000000
-
-[[models]]
-pattern = "fable"
-display_name = "Fable"
-context_limit = 1000000
-
-# Context modifiers override context limits and append suffix to display names
-# They are matched independently, enabling composition:
-#   model "Opus 4" + modifier " 1M" = "Opus 4 1M"
-
-# Example:
+# Context modifiers override context limits and append suffix to display names:
 # [[context_modifiers]]
 # pattern = "[1m]"
 # display_suffix = " 1M"
