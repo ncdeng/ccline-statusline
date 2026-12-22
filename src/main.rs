@@ -136,6 +136,41 @@ fn main() {
     // `--week <resets_at> <used_percentage>`: this 7d window's spend as JSON
     // ({"usd","tokens","behind"}, or null), for a surface that draws the status
     // line itself, like the Claude Desktop mod. Same scan and cache as below.
+    if std::env::args().nth(1).as_deref() == Some("--week-line") {
+        let seven = paths::ccline_dir()
+            .join("state")
+            .join("sessions")
+            .read_dir()
+            .ok()
+            .and_then(|rd| {
+                rd.flatten()
+                    .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+                    .max_by_key(|(t, _)| *t)
+            })
+            .and_then(|(_, p)| store::read_json(&p))
+            .and_then(|v| js::get(Some(&v), &["last_input", "rate_limits", "seven_day"]).cloned())
+            .or_else(|| {
+                let rl = quota::resolve_rate_limits(None)?;
+                rl.get("seven_day").cloned()
+            });
+        let t0 = Instant::now();
+        let mut week = guard(|| quota::week_spend(seven.as_ref())).flatten();
+        while week.as_ref().is_some_and(|wk| wk.behind) && t0.elapsed() < Duration::from_secs(4) {
+            week = guard(|| quota::week_spend(seven.as_ref())).flatten();
+        }
+        if let Some(wk) = week {
+            let used = js::as_number(js::get(seven.as_ref(), &["used_percentage"])).unwrap_or(0.0);
+            let mut out = format!("{} {} tok", fmt::fmt_usd(wk.usd), fmt::fmt_k(wk.tokens));
+            if wk.behind {
+                out.push('…');
+            } else if used >= 5.0 {
+                let f = used / 100.0;
+                out += &format!("/~{} {} tok", fmt::fmt_usd(wk.usd / f), fmt::fmt_k(wk.tokens / f));
+            }
+            println!("{out}");
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--week") {
         let a: Vec<String> = std::env::args().skip(2).collect();
         let pct = a.get(1).and_then(|s| s.parse::<f64>().ok());
